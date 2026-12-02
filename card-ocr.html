@@ -1,0 +1,1051 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>카드 등록 (OMOD010) PoC</title>
+<!--
+  [PoC] OMOD010 결제 수단 등록 - 카드 등록 + 카드 스캔(OCR) - 운영 배포 금지
+  - Figma: Osulloc 고도화 > OMOD010_결제 수단 등록 (v1.3)
+  - 카메라: getUserMedia (HTTPS 또는 localhost 에서만 동작)
+  - OCR: Tesseract.js (브라우저 내 처리, 카드 이미지는 서버로 전송되지 않음)
+  - URL 파라미터(테스트/튜닝용)
+      ?debug=1     스캔 화면 디버그 정보 + 하단 테스트 기록 표시
+      ?rotate=1    세로형 카드(90° 회전) 인식 시도
+      ?psm=11 &votes=2 &minBlur=25 &width=960
+-->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<style>
+  /* ===== Design tokens (Figma 변수 값) ===== */
+  :root {
+    --surface: #fff;
+    --text-primary: #000;
+    --text-strong: #111;
+    --text-secondary: #555f5b;
+    --text-tertiary: #7b7b7b;
+    --text-oncolor: #fff;
+    --text-oncolor-secondary: #b8c0bd;
+    --border-subtle: #e8ebea;
+    --input-bg-default: #fff;
+    --input-border-default: #d5dad8;
+    --input-border-focus: #111;
+    --input-placeholder: #7b7b7b;
+    --checkbox-box-bg-checked: #1c6655;
+    --neutral-ink: #000;
+    --button-secondary-bg: #fff;
+    --button-secondary-border: #000;
+    --button-secondary-text: #000;
+    --sheet-bg: #fff;
+    --sheet-dim: rgba(17, 17, 17, .5);
+    --sheet-grabber-bg: #d5dad8;
+    --dim-dark: rgba(0, 0, 0, .9);
+    --surface-inverse-raised: #2a302e;
+    --border-guide: #5e8f79;
+
+    --sp-1: 4px; --sp-1-5: 6px; --sp-2: 8px; --sp-3: 12px; --sp-4: 16px;
+    --sp-5: 20px; --sp-6: 24px; --sp-8: 32px;
+    --r-xxa: 2px; --r-xs: 4px; --r-md: 12px; --r-lg: 16px; --r-full: 999px;
+
+    --fs-caption: 12px; --lh-caption: 16px;
+    --fs-body-sm: 13px; --lh-body-sm: 18px;
+    --fs-14: 14px;
+    --fs-body: 15px; --lh-body: 22px;
+    --fs-title: 17px; --lh-title: 24px;
+    --fs-h2: 20px; --lh-h2: 28px;
+  }
+
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; }
+  body {
+    font-family: "Pretendard Variable", Pretendard, -apple-system, BlinkMacSystemFont, "Apple SD Gothic Neo", "Malgun Gothic", sans-serif;
+    color: var(--text-primary); background: var(--surface);
+    -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent;
+  }
+  button { font: inherit; color: inherit; cursor: pointer; padding: 0; border: 0; background: none; }
+  p { margin: 0; }
+  [hidden] { display: none !important; }
+
+  /* ===== LayerHeader ===== */
+  .layer-hd {
+    position: sticky; top: 0; z-index: 10;
+    height: 56px; display: flex; align-items: center; padding: 0 8px;
+    background: var(--surface); border-bottom: 1px solid var(--border-subtle);
+  }
+  .layer-hd .back { width: 44px; height: 44px; display: grid; place-items: center; }
+  .layer-hd .back img { width: 22px; height: 22px; display: block; }
+  .layer-hd h1 { margin: 0; font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 600; color: var(--text-primary); }
+
+  /* ===== 카드 정보 입력 ===== */
+  .reg {
+    max-width: 480px; margin: 0 auto;
+    display: flex; flex-direction: column; gap: var(--sp-5);
+    padding: var(--sp-6) var(--sp-5) calc(90px + var(--sp-6) + env(safe-area-inset-bottom));
+  }
+  .title-row { display: flex; align-items: flex-end; justify-content: space-between; }
+  .title-row h2 { margin: 0; font-size: var(--fs-h2); line-height: var(--lh-h2); font-weight: 700; color: var(--text-strong); }
+  .title-row .corp { padding-bottom: 2px; }
+
+  /* SelectionControl (checkbox) */
+  .chk { position: relative; display: inline-flex; align-items: center; gap: var(--sp-2); cursor: pointer; }
+  .chk input { position: absolute; opacity: 0; width: 0; height: 0; }
+  .chk .box {
+    flex: none; width: 22px; height: 22px; border-radius: var(--r-xxa);
+    border: 1px solid var(--input-border-default); background: var(--input-bg-default);
+    display: grid; place-items: center;
+  }
+  .chk .box img { width: 16px; height: 16px; display: block; visibility: hidden; }
+  .chk input:checked + .box { background: var(--checkbox-box-bg-checked); border-color: var(--checkbox-box-bg-checked); }
+  .chk input:checked + .box img { visibility: visible; }
+  .chk input:focus-visible + .box { outline: 2px solid var(--checkbox-box-bg-checked); outline-offset: 2px; }
+  .chk .lbl { font-size: var(--fs-14); line-height: var(--lh-body); color: var(--text-primary); white-space: nowrap; }
+
+  /* FormField + Input */
+  .field { display: flex; flex-direction: column; gap: var(--sp-1-5); }
+  .field > label, .field > .label {
+    font-size: var(--fs-body-sm); line-height: var(--lh-body-sm); font-weight: 600; color: var(--text-strong);
+  }
+  .inputs { display: flex; gap: var(--sp-2); }
+  .inputs .ipt { flex: 1 1 0; }
+  .ipt {
+    flex: none; min-width: 0; width: 100%; height: 48px; padding: 0 var(--sp-4);
+    border: 1px solid var(--input-border-default); border-radius: var(--r-xs); background: var(--input-bg-default);
+    font: inherit; font-size: var(--fs-body); line-height: var(--lh-body); color: var(--text-primary);
+    outline: none; -webkit-appearance: none; appearance: none;
+  }
+  .ipt::placeholder { color: var(--input-placeholder); opacity: 1; }
+  .ipt:focus { border-color: var(--input-border-focus); }
+  .ipt.center { text-align: center; }
+  .helper { font-size: var(--fs-caption); line-height: var(--lh-caption); color: var(--text-tertiary); }
+
+  /* Button */
+  .scan-row { display: flex; justify-content: center; }
+  .btn-secondary {
+    height: 40px; padding: 0 var(--sp-5); border-radius: var(--r-xs);
+    border: 1px solid var(--button-secondary-border); background: var(--button-secondary-bg); color: var(--button-secondary-text);
+    font-size: var(--fs-body); line-height: var(--lh-body); font-weight: 600;
+  }
+  .btn-ink {
+    width: 100%; height: 52px; padding: 0 var(--sp-5); border-radius: var(--r-xs);
+    background: var(--neutral-ink); color: var(--text-oncolor);
+    font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 600;
+  }
+  .btn-ink:disabled { background: #c8cecb; cursor: default; }
+
+  /* 약관 */
+  .terms { display: flex; flex-direction: column; }
+  .terms-row { height: 40px; display: flex; align-items: center; justify-content: space-between; }
+  .terms-row.sub { padding-left: var(--sp-5); }
+  .terms-toggle { width: 32px; height: 40px; display: grid; place-items: center; margin-right: -8px; }
+  .terms-toggle img { width: 16px; height: 16px; display: block; }
+  .terms-view { font-size: var(--fs-body-sm); line-height: var(--lh-body-sm); font-weight: 600; color: var(--text-secondary); padding: 11px 0 11px 8px; }
+
+  /* LayerFooter */
+  .layer-ft {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 10;
+    padding: 8px 20px calc(30px + env(safe-area-inset-bottom)); background: var(--surface);
+  }
+  .layer-ft .btn-ink { display: block; max-width: 440px; margin: 0 auto; }
+
+  /* ===== Scrim / BottomSheet / Modal ===== */
+  .scrim { position: fixed; inset: 0; z-index: 100; background: var(--sheet-dim); }
+  .sheet {
+    position: fixed; left: 0; right: 0; bottom: 0; z-index: 101;
+    max-height: 90vh; max-height: 90dvh; display: flex; flex-direction: column;
+    background: var(--sheet-bg); border-radius: var(--r-md) var(--r-md) 0 0;
+    padding: var(--sp-2) var(--sp-5) calc(30px + env(safe-area-inset-bottom));
+    animation: sheetUp .25s ease-out;
+  }
+  @keyframes sheetUp { from { transform: translateY(100%); } to { transform: none; } }
+  .sheet-hd { flex: none; display: flex; flex-direction: column; gap: 16px; margin-bottom: 16px; }
+  .sheet-hd .grabber { display: flex; justify-content: center; padding: var(--sp-1) 0; }
+  .sheet-hd .grabber i { width: 40px; height: 4px; border-radius: var(--r-full); background: var(--sheet-grabber-bg); }
+  .sheet-hd h3 { margin: 0; font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 700; color: var(--text-primary); }
+  .sheet-body {
+    flex: 1 1 auto; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; overscroll-behavior: contain;
+    font-size: var(--fs-14); line-height: var(--lh-body); color: var(--text-secondary); white-space: pre-wrap; word-break: keep-all;
+  }
+  .sheet-ft { flex: none; padding-top: var(--sp-1); margin-top: 16px; }
+
+  .modal {
+    position: fixed; z-index: 201; left: 50%; top: 50%; transform: translate(-50%, -50%);
+    width: 320px; max-width: calc(100% - 40px); padding: var(--sp-6);
+    display: flex; flex-direction: column; gap: var(--sp-3);
+    background: var(--surface); border-radius: var(--r-xs);
+    filter: drop-shadow(0 12px 20px rgba(17, 17, 17, .24));
+  }
+  .modal-scrim { z-index: 200; }
+  .modal .msg { font-size: var(--fs-14); line-height: var(--lh-body); color: var(--text-secondary); text-align: center; white-space: pre-line; }
+  .modal .actions { display: flex; gap: var(--sp-2); padding-top: var(--sp-2); }
+  .modal .actions button {
+    flex: 1 1 0; height: 40px; border-radius: var(--r-xs); background: var(--neutral-ink); color: var(--text-oncolor);
+    font-size: var(--fs-body); line-height: var(--lh-body); font-weight: 600;
+  }
+
+  /* ===== 카드 스캔 레이어 (FullScreenLayer 카드 스캔) ===== */
+  /* 카메라 시작 전 가이드 안쪽 = Figma scanGuide 배경색 */
+  .scan { position: fixed; inset: 0; z-index: 300; background: var(--surface-inverse-raised); overflow: hidden; }
+  .scan video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  .scan-ui {
+    position: absolute; inset: 0; display: flex; flex-direction: column; color: var(--text-oncolor);
+    padding-top: env(safe-area-inset-top); overflow: hidden;
+  }
+  .scan-ui > * { position: relative; z-index: 2; }
+  .scan-ui > .scan-hd { z-index: 3; } /* 가이드 딤(box-shadow) 위로 */
+  .scan-hd { flex: none; height: 56px; display: flex; align-items: center; padding: 0 8px; }
+  .scan-hd .back { width: 44px; height: 44px; display: grid; place-items: center; }
+  .scan-hd .back img { width: 22px; height: 22px; display: block; }
+  .scan-hd h2 { flex: 1; margin: 0; font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 600; color: var(--text-oncolor); }
+  .torch {
+    margin-right: 12px; border: 1px solid rgba(255,255,255,.5); border-radius: var(--r-full);
+    color: var(--text-oncolor); font-size: var(--fs-caption); line-height: var(--lh-caption); padding: 4px 10px;
+  }
+  .torch.on { background: #fff; color: #000; }
+  .scan-guide-wrap {
+    display: flex; flex-direction: column; align-items: center; gap: var(--sp-6);
+    padding: var(--sp-8) var(--sp-5) var(--sp-6);
+  }
+  .scan-info, .tip { position: relative; z-index: 1; }
+  .scan-info { display: flex; flex-direction: column; align-items: center; gap: var(--sp-2); padding-bottom: var(--sp-4); text-align: center; }
+  .scan-info .tit { font-size: var(--fs-h2); line-height: var(--lh-h2); font-weight: 700; color: var(--text-oncolor); }
+  .scan-info .sub { font-size: var(--fs-body-sm); line-height: var(--lh-body-sm); color: var(--text-oncolor-secondary); }
+  .guide {
+    position: relative; z-index: 0; width: 100%; max-width: 440px; aspect-ratio: 350 / 221; border-radius: var(--r-lg);
+    /* 가이드 바깥 영역 딤 (Figma dim-dark) - 가이드 안쪽은 카메라 영상이 보임 */
+    box-shadow: 0 0 0 200vmax var(--dim-dark);
+  }
+  .guide .c { position: absolute; width: 36px; height: 36px; border: 3px solid var(--border-guide); }
+  .guide .tl { top: 0; left: 0; border-right: 0; border-bottom: 0; border-top-left-radius: var(--r-lg); }
+  .guide .tr { top: 0; right: 0; border-left: 0; border-bottom: 0; border-top-right-radius: var(--r-lg); }
+  .guide .bl { bottom: 0; left: 0; border-right: 0; border-top: 0; border-bottom-left-radius: var(--r-lg); }
+  .guide .br { bottom: 0; right: 0; border-left: 0; border-top: 0; border-bottom-right-radius: var(--r-lg); }
+  .guide .line {
+    position: absolute; left: 24px; right: 24px; top: 50%; height: 2px; border-radius: var(--r-full);
+    background: var(--border-guide); opacity: .8; animation: scanline 1.8s ease-in-out infinite alternate;
+  }
+  @keyframes scanline { from { top: 12%; } to { top: 88%; } }
+  .guide.ok .c { border-color: #fff; }
+  .guide.ok .line { background: #fff; animation: none; }
+  .tip { font-size: var(--fs-body-sm); line-height: var(--lh-body-sm); color: var(--text-oncolor-secondary); text-align: center; min-height: 18px; }
+  .tip.warn { color: #ffd479; }
+
+  .debug {
+    margin: 0 20px; padding: 8px; background: rgba(255,255,255,.08); border-radius: 8px;
+    font-size: 11px; line-height: 1.45; max-height: 28vh; overflow: auto;
+  }
+  .debug canvas { display: block; width: 100%; max-width: 260px; height: auto; margin: 0 auto 6px; background: #fff; }
+  .debug pre { margin: 0; white-space: pre-wrap; word-break: break-all; font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+  .scan-ft { margin-top: auto; padding: 8px 20px calc(30px + env(safe-area-inset-bottom)); }
+  .scan-ft .btn-manual {
+    width: 100%; height: 52px; border-radius: var(--r-xs);
+    border: 1px solid var(--button-secondary-border); background: var(--button-secondary-bg); color: var(--button-secondary-text);
+    font-size: var(--fs-title); line-height: var(--lh-title); font-weight: 600;
+  }
+  .scan-ft .btn-manual.pulse { animation: pulse 1.2s ease-in-out infinite; }
+  @keyframes pulse { 50% { box-shadow: 0 0 0 6px rgba(94, 143, 121, .6); } }
+
+  /* ===== PoC 테스트 기록 (?debug=1) ===== */
+  .poc-log { border-top: 1px dashed var(--input-border-default); padding-top: 12px; }
+  .poc-log .hd { display: flex; justify-content: space-between; align-items: center; font-size: 13px; font-weight: 600; }
+  .poc-log .hd button { border: 1px solid var(--input-border-default); border-radius: 4px; font-size: 12px; padding: 3px 8px; }
+  .poc-log pre { font-size: 12px; line-height: 1.6; white-space: pre-wrap; background: #fafafa; border: 1px solid #eee; padding: 10px; border-radius: 6px; min-height: 48px; margin: 6px 0 0; }
+</style>
+</head>
+<body>
+
+<!-- ================= FullScreenLayer 카드 등록 ================= -->
+<header class="layer-hd">
+  <button type="button" class="back" id="btnPageBack" aria-label="뒤로가기"><img src="img/ic_back.svg" width="22" height="22" alt=""></button>
+  <h1>카드 등록</h1>
+</header>
+
+<main class="reg">
+  <div class="title-row">
+    <h2>카드를 등록하고<br>간편하게 결제하세요</h2>
+    <!-- (8) 법인카드: 미체크 디폴트 -->
+    <label class="chk corp">
+      <input type="checkbox" id="chkCorp">
+      <span class="box"><img src="img/ic_check.svg" width="16" height="16" alt=""></span>
+      <span class="lbl">법인카드</span>
+    </label>
+  </div>
+
+  <!-- (1) 카드번호: 각 4자리 -->
+  <div class="field">
+    <label for="cn1">카드번호</label>
+    <div class="inputs">
+      <input class="ipt center" id="cn1" inputmode="numeric" maxlength="4" placeholder="0000" autocomplete="off" aria-label="카드번호 1">
+      <input class="ipt center" id="cn2" inputmode="numeric" maxlength="4" placeholder="0000" autocomplete="off" aria-label="카드번호 2">
+      <input class="ipt center" id="cn3" inputmode="numeric" maxlength="4" placeholder="0000" autocomplete="off" aria-label="카드번호 3">
+      <input class="ipt center" id="cn4" inputmode="numeric" maxlength="4" placeholder="0000" autocomplete="off" aria-label="카드번호 4">
+    </div>
+    <p class="helper">본인 명의의 신용/체크카드만 등록할 수 있습니다</p>
+  </div>
+
+  <!-- (2) 유효기간: 년/월 각 2자리 -->
+  <div class="field">
+    <label for="expMM">유효기간</label>
+    <div class="inputs">
+      <input class="ipt" id="expMM" inputmode="numeric" maxlength="2" placeholder="MM" autocomplete="off" aria-label="유효기간 월">
+      <input class="ipt" id="expYY" inputmode="numeric" maxlength="2" placeholder="YY" autocomplete="off" aria-label="유효기간 년">
+    </div>
+  </div>
+
+  <!-- (3) 생년월일: 6자리 (개인카드) -->
+  <div class="field" id="fieldBirth">
+    <label for="birth">생년월일</label>
+    <input class="ipt" id="birth" inputmode="numeric" maxlength="6" placeholder="YYMMDD (6자리)" autocomplete="off">
+  </div>
+
+  <!-- (8-1) 사업자번호: 3/2/5자리 (법인카드) -->
+  <div class="field" id="fieldBiz" hidden>
+    <label for="biz1">사업자번호</label>
+    <div class="inputs">
+      <input class="ipt" id="biz1" inputmode="numeric" maxlength="3" placeholder="000" autocomplete="off" aria-label="사업자번호 1">
+      <input class="ipt" id="biz2" inputmode="numeric" maxlength="2" placeholder="00" autocomplete="off" aria-label="사업자번호 2">
+      <input class="ipt" id="biz3" inputmode="numeric" maxlength="5" placeholder="00000" autocomplete="off" aria-label="사업자번호 3">
+    </div>
+  </div>
+
+  <!-- (4) 카드 비밀번호: 2자리, 마스킹 -->
+  <div class="field">
+    <label for="pwd">카드 비밀번호</label>
+    <input class="ipt" id="pwd" type="password" inputmode="numeric" maxlength="2" placeholder="비밀번호 앞 2자리" autocomplete="off">
+  </div>
+
+  <!-- (5) 카드 스캔하기 -->
+  <div class="scan-row">
+    <button type="button" id="btnScan" class="btn-secondary">카드 스캔하기</button>
+  </div>
+
+  <!-- (6) 이용약관 동의 -->
+  <div class="terms">
+    <div class="terms-row">
+      <label class="chk">
+        <input type="checkbox" id="chkAll">
+        <span class="box"><img src="img/ic_check.svg" width="16" height="16" alt=""></span>
+        <span class="lbl">[필수] 이용약관 전체 동의</span>
+      </label>
+      <button type="button" class="terms-toggle" id="btnTermsToggle" aria-expanded="false" aria-controls="termsList" aria-label="약관 펼치기">
+        <img id="icTermsToggle" src="img/ic_chev_down.svg" width="16" height="16" alt="">
+      </button>
+    </div>
+    <div id="termsList" hidden>
+      <div class="terms-row sub">
+        <label class="chk">
+          <input type="checkbox" class="chk-term" data-term="efin">
+          <span class="box"><img src="img/ic_check.svg" width="16" height="16" alt=""></span>
+          <span class="lbl">[필수] 전자금융거래 이용약관</span>
+        </label>
+        <button type="button" class="terms-view" data-term="efin">보기</button>
+      </div>
+      <div class="terms-row sub">
+        <label class="chk">
+          <input type="checkbox" class="chk-term" data-term="privacy">
+          <span class="box"><img src="img/ic_check.svg" width="16" height="16" alt=""></span>
+          <span class="lbl">[필수] 개인정보의 수집 및 이용동의</span>
+        </label>
+        <button type="button" class="terms-view" data-term="privacy">보기</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- PoC 테스트 기록 (?debug=1 일 때만) -->
+  <div class="poc-log" id="pocLog" hidden>
+    <div class="hd"><span>PoC 스캔 테스트 기록</span><button type="button" id="btnClearLog">지우기</button></div>
+    <pre id="log"></pre>
+  </div>
+</main>
+
+<!-- (7) 카드 등록하기 -->
+<footer class="layer-ft">
+  <button type="button" id="btnSubmit" class="btn-ink" disabled>카드 등록하기</button>
+</footer>
+
+<!-- ================= (6-3) 약관 안내 바텀시트 ================= -->
+<div id="sheetScrim" class="scrim" hidden></div>
+<section id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheetTitle" hidden>
+  <div class="sheet-hd">
+    <div class="grabber"><i></i></div>
+    <h3 id="sheetTitle">이용 약관 동의</h3>
+  </div>
+  <div class="sheet-body" id="sheetBody"></div>
+  <div class="sheet-ft"><button type="button" class="btn-ink" id="btnSheetOk">확인</button></div>
+</section>
+
+<!-- ================= (9) 에러 알럿 팝업 ================= -->
+<div id="modalScrim" class="scrim modal-scrim" hidden></div>
+<div id="modal" class="modal" role="alertdialog" aria-modal="true" aria-describedby="modalMsg" hidden>
+  <p class="msg" id="modalMsg"></p>
+  <div class="actions"><button type="button" id="btnModalOk">확인</button></div>
+</div>
+
+<!-- ================= (5-1) 카드 스캔 레이어 ================= -->
+<section id="scanLayer" class="scan" hidden aria-label="카드 스캔">
+  <video id="video" playsinline muted autoplay></video>
+  <div class="scan-ui">
+    <header class="scan-hd">
+      <button type="button" id="btnBack" class="back" aria-label="뒤로가기"><img src="img/ic_back_white.svg" width="22" height="22" alt=""></button>
+      <h2>카드 스캔</h2>
+      <button type="button" id="btnTorch" class="torch" hidden>플래시</button>
+    </header>
+
+    <div class="scan-guide-wrap">
+      <div class="scan-info">
+        <p class="tit">카드를 사각형 안에 맞춰주세요</p>
+        <p class="sub">본인 명의의 신용/체크카드만 등록할 수 있습니다</p>
+      </div>
+      <div id="guide" class="guide">
+        <i class="c tl"></i><i class="c tr"></i><i class="c bl"></i><i class="c br"></i>
+        <i class="line"></i>
+      </div>
+      <p id="tip" class="tip">밝은 곳에서 카드 앞면을 스캔해주세요</p>
+    </div>
+
+    <div id="debug" class="debug" hidden>
+      <canvas id="dbgCanvas"></canvas>
+      <pre id="dbgText"></pre>
+    </div>
+
+    <!-- (5-2) 번호 직접 입력하기 -->
+    <div class="scan-ft">
+      <button type="button" id="btnManual" class="btn-manual">번호 직접 입력하기</button>
+    </div>
+  </div>
+</section>
+
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  var $ = function (id) { return document.getElementById(id); };
+  var qs = new URLSearchParams(location.search);
+
+  /* =====================================================================
+   * 1. 카드 등록 폼 (OMOD010)
+   * ===================================================================== */
+  var cnInputs = [$('cn1'), $('cn2'), $('cn3'), $('cn4')];
+  var expMM = $('expMM'), expYY = $('expYY'), birth = $('birth'), pwd = $('pwd');
+  var bizInputs = [$('biz1'), $('biz2'), $('biz3')];
+  var chkCorp = $('chkCorp'), chkAll = $('chkAll');
+  var termChecks = Array.prototype.slice.call(document.querySelectorAll('.chk-term'));
+  var btnSubmit = $('btnSubmit');
+
+  // 현재 화면에서 입력 순서 (자동 포커스 이동용)
+  function inputOrder() {
+    var mid = chkCorp.checked ? bizInputs : [birth];
+    return cnInputs.concat([expMM, expYY], mid, [pwd]);
+  }
+
+  // 숫자만 + 최대 자리 입력 시 다음 칸 포커스 (Figma 공통 메모)
+  inputOrder().concat(bizInputs, [birth]).forEach(function (el) {
+    if (el._bound) return; el._bound = true;
+    el.addEventListener('input', function () {
+      var v = el.value.replace(/[^0-9]/g, '');
+      if (v !== el.value) el.value = v;
+      if (v.length >= el.maxLength) {
+        var order = inputOrder(), i = order.indexOf(el);
+        if (i > -1 && order[i + 1]) order[i + 1].focus();
+      }
+      updateSubmit();
+    });
+  });
+
+  // 카드번호 첫 칸에 16자리 붙여넣기 → 4칸 분배
+  cnInputs[0].addEventListener('paste', function (e) {
+    var t = ((e.clipboardData || window.clipboardData).getData('text') || '').replace(/[^0-9]/g, '');
+    if (t.length > 4) { e.preventDefault(); fillCardNo(t); updateSubmit(); }
+  });
+
+  // (8) 법인카드 체크 → 사업자번호 / 미체크 → 생년월일
+  chkCorp.addEventListener('change', function () {
+    $('fieldBiz').hidden = !chkCorp.checked;
+    $('fieldBirth').hidden = chkCorp.checked;
+    updateSubmit();
+  });
+
+  // (6) 전체 동의 ↔ 개별 동의
+  chkAll.addEventListener('change', function () {
+    termChecks.forEach(function (c) { c.checked = chkAll.checked; });
+    updateSubmit();
+  });
+  termChecks.forEach(function (c) {
+    c.addEventListener('change', function () {
+      chkAll.checked = termChecks.every(function (t) { return t.checked; });
+      updateSubmit();
+    });
+  });
+
+  // (6-1) 펼침/접힘
+  $('btnTermsToggle').addEventListener('click', function () {
+    var list = $('termsList'), open = list.hidden;
+    list.hidden = !open;
+    this.setAttribute('aria-expanded', String(open));
+    this.setAttribute('aria-label', open ? '약관 접기' : '약관 펼치기');
+    $('icTermsToggle').src = open ? 'img/ic_chev_up.svg' : 'img/ic_chev_down.svg';
+  });
+
+  // (6-2)(6-3) 보기 → 약관 바텀시트
+  var TERMS = {
+    efin: { title: '전자금융거래 이용약관' },
+    privacy: { title: '개인정보의 수집 및 이용동의' }
+  };
+  var SAMPLE_TERMS =
+    '제1조 (목적)\n이 약관은 주식회사 오설록(이하 “회사")이 제공하는 서비스(이하 "서비스") 의 이용 조건 및 절차에 관한 기본적인 사항 등을 규정하는 데 그 목적이 있습니다.\n\n' +
+    '제 2 조 (용어의 정의)\n① 아모레퍼시픽 뷰티포인트[AMOREPACIFIC Beauty Point, 이하 “뷰티포인트(Beauty Point)”] : 회사가 운영하는 뷰티포인트 서비스에 관한 제도에 따라 회사 및 뷰티포인트 제휴사”가 그 구매고객 중 뷰티포인트 멤버십 회원으로 가입한 고객에게 상품 또는 용역의 구매시 적립 또는 사용할 수 있도록 하는 등 다양한 혜택을 제공하기 위하여 부여하는 포인트입니다.\n' +
+    '② 뷰티온포인트(Beauty On Point, 이하 “뷰티온포인트”) : 회사 및 제휴사가 지정한 인터넷 사이트에서 온라인 활동을 함으로써 일정 기준에 부합할 경우 포인트의 적립·사용·뷰티포인트전환 등이 가능한 온라인 포인트를 말합니다.\n' +
+    '③ 뷰티포인트 제휴사(이하 “제휴사”) : 회사와 뷰티포인트 제휴 계약을 체결한 업체(법인, 개인 사업자 포함)를 의미합니다. 회사의 계열회사{(주)이니스프리, (주)에뛰드 등을 포함}는 물론이고 계열회사가 아닌 업체도 회사와의 뷰티포인트 제휴 계약에 의하여 제휴사가 될 수 있습니다.\n' +
+    '④ 토탈뷰티서비스 : 회사와 제휴사가 뷰티포인트 멤버십 회원에게 화장품, 피부미용, 녹차, 웰빙(Well-being), 건강 등 회사 및 제휴사가 제공하는 서비스와 관련하여 상품, 용역 등에 관한 종합적인 정보 및 관련 서비스를 제공하는 것을 말합니다.\n' +
+    '⑤ 뷰티포인트 멤버십 회원(이하 “회원”) : 이 약관 및 개인정보와 관련한 내용에 동의하고 회사 및 제휴사가 제공한 본인확인 방법을 거친 후 회원 가입을 승낙 받아, 뷰티포인트 서비스 및 토탈뷰티서비스를 받을 수 있는 권리를 갖는 고객을 말합니다.\n' +
+    '⑥ 매장 : 백화점, 마트 내 회사 및 제휴사의 브랜드 매장, 회사 및 제휴사의 독립 브랜드 매장, 가맹사업거래의 공정화에 관한 법률에 의하여 회사 또는 제휴사와 가맹계약을 맺고 가맹사업을 영위하는 가맹점 등을 말합니다.\n' +
+    '⑦ 방문판매원 : 방문판매 등에 관한 법률에 따라 회사 및 제휴사의 제품을 방문판매의 방법으로 판매하는 개인사업자(카운셀러, 뷰레이터, 뷰티매니저 등)를 말합니다.\n' +
+    '⑧ 아모레퍼시픽 멤버십 뷰티포인트 카드(이하 “회원카드”) : 회원이 뷰티포인트 서비스를 이용할 수 있도록 회사 및 제휴사가 발행하는 멤버십 전용카드를 말합니다.';
+
+  Array.prototype.forEach.call(document.querySelectorAll('.terms-view'), function (btn) {
+    btn.addEventListener('click', function () {
+      var t = TERMS[btn.getAttribute('data-term')] || {};
+      $('sheetTitle').textContent = t.title || '이용 약관 동의';
+      $('sheetBody').textContent = SAMPLE_TERMS; // TODO: 실제 약관 데이터 연동
+      $('sheetBody').scrollTop = 0;
+      openOverlay('sheet');
+    });
+  });
+  $('btnSheetOk').addEventListener('click', function () { closeOverlay('sheet'); });
+  $('sheetScrim').addEventListener('click', function () { closeOverlay('sheet'); });
+
+  // (9) 알럿
+  var modalOnClose = null;
+  function alertModal(msg, onClose) {
+    $('modalMsg').textContent = msg;
+    modalOnClose = onClose || null;
+    openOverlay('modal');
+    $('btnModalOk').focus();
+  }
+  $('btnModalOk').addEventListener('click', function () {
+    closeOverlay('modal');
+    var cb = modalOnClose; modalOnClose = null;
+    if (cb) cb();
+  });
+
+  function openOverlay(name) {
+    $(name + 'Scrim').hidden = false; $(name).hidden = false;
+    document.body.style.overflow = 'hidden';
+  }
+  function closeOverlay(name) {
+    $(name + 'Scrim').hidden = true; $(name).hidden = true;
+    if ($('sheet').hidden && $('modal').hidden && $('scanLayer').hidden) document.body.style.overflow = '';
+  }
+
+  // (7) 필수 입력 + 약관 전체 동의 시 활성화
+  function updateSubmit() {
+    var cardLen = cnInputs.map(function (el) { return el.value; }).join('').length;
+    var ok = cardLen >= 15 &&
+      expMM.value.length === 2 && expYY.value.length === 2 &&
+      (chkCorp.checked
+        ? bizInputs.every(function (el) { return el.value.length === el.maxLength; })
+        : birth.value.length === 6) &&
+      pwd.value.length === 2 &&
+      termChecks.every(function (c) { return c.checked; });
+    btnSubmit.disabled = !ok;
+  }
+
+  // (9) 등록 클릭 시 검증
+  btnSubmit.addEventListener('click', function () {
+    var cardNo = cnInputs.map(function (el) { return el.value; }).join('');
+    if (!validCardNo(cardNo)) return alertModal('카드 정보를 알 수 없습니다.', function () { cnInputs[0].focus(); });
+    if (!validExpiry(expMM.value, expYY.value)) return alertModal('유효기간을 확인해주세요', function () { expMM.focus(); });
+    if (chkCorp.checked) {
+      if (!validBizNo(bizInputs.map(function (el) { return el.value; }).join(''))) return alertModal('사업자 번호를 확인해주세요', function () { bizInputs[0].focus(); });
+    } else if (!validBirth(birth.value)) {
+      return alertModal('생년월일을 확인해주세요', function () { birth.focus(); });
+    }
+    if (!/^[0-9]{2}$/.test(pwd.value)) return alertModal('비밀번호를 확인해주세요', function () { pwd.focus(); });
+    // 사용불가 카드(사고/정지/도난) → "사용할 수 없는 카드입니다" 는 간편결제 솔루션 응답으로 처리 (서버 연동 필요)
+    alertModal('[PoC] 입력값 검증을 통과했습니다.\n(카드 등록 API 미연동)');
+  });
+
+  $('btnPageBack').addEventListener('click', function () { history.back(); });
+
+  /* ---------------- 검증 함수 ---------------- */
+  function luhn(num) {
+    var sum = 0, dbl = false;
+    for (var i = num.length - 1; i >= 0; i--) {
+      var n = num.charCodeAt(i) - 48;
+      if (dbl) { n *= 2; if (n > 9) n -= 9; }
+      sum += n; dbl = !dbl;
+    }
+    return sum % 10 === 0;
+  }
+  function validCardNo(n) {
+    if (!/^[0-9]{15,16}$/.test(n)) return false;
+    if (n.length === 15) return /^3[47]/.test(n) && luhn(n);              // AMEX
+    if (/^3[47]/.test(n)) return false;
+    // Visa(4) / Master(51-55, 22-27) / JCB(35) / Discover·UnionPay(6) / 국내전용(9)
+    return /^(4|5[1-5]|2[2-7]|35|6|9)/.test(n) && luhn(n);
+  }
+  function validExpiry(mm, yy) {
+    if (!/^(0[1-9]|1[0-2])$/.test(mm) || !/^[0-9]{2}$/.test(yy)) return false;
+    var now = new Date();
+    var cur = now.getFullYear() * 12 + now.getMonth();
+    var v = (2000 + parseInt(yy, 10)) * 12 + (parseInt(mm, 10) - 1);
+    return v >= cur && v <= cur + 12 * 15;
+  }
+  function validBirth(s) {
+    if (!/^[0-9]{6}$/.test(s)) return false;
+    var yy = +s.substr(0, 2), mm = +s.substr(2, 2), dd = +s.substr(4, 2);
+    return [1900, 2000].some(function (c) {
+      var d = new Date(c + yy, mm - 1, dd);
+      return d.getFullYear() === c + yy && d.getMonth() === mm - 1 && d.getDate() === dd && d <= new Date();
+    });
+  }
+  function validBizNo(s) {
+    if (!/^[0-9]{10}$/.test(s)) return false;
+    var w = [1, 3, 7, 1, 3, 7, 1, 3, 5], sum = 0;
+    for (var i = 0; i < 9; i++) sum += (+s[i]) * w[i];
+    sum += Math.floor((+s[8]) * 5 / 10);
+    return (10 - sum % 10) % 10 === +s[9];
+  }
+
+  function fillCardNo(no) {
+    for (var i = 0; i < 4; i++) cnInputs[i].value = no.substr(i * 4, 4);
+  }
+
+  /* =====================================================================
+   * 2. 카드 스캔 (OCR) - (5-1)
+   * ===================================================================== */
+  var CFG = {
+    debug: qs.get('debug') === '1',
+    rotate: qs.get('rotate') === '1',
+    cropWidth: +qs.get('width') || 960,     // OCR 입력 이미지 가로(px)
+    psm: qs.get('psm') || '11',             // Tesseract 페이지 분할 모드 (11: sparse text, 6: block)
+    votesRequired: +qs.get('votes') || 2,   // 같은 번호가 N번 나와야 확정
+    minBlur: +qs.get('minBlur') || 25,      // 선명도(Laplacian 분산) 최소값
+    minBright: 45, maxBright: 230,
+    expiryWaitMs: 2500,
+    hintAfterMs: 15000
+  };
+  var TIP_DEFAULT = '밝은 곳에서 카드 앞면을 스캔해주세요';
+
+  var layer = $('scanLayer'), video = $('video'), guide = $('guide'), tipEl = $('tip');
+  var dbgBox = $('debug'), dbgCanvas = $('dbgCanvas'), dbgText = $('dbgText');
+  var btnTorch = $('btnTorch'), btnManual = $('btnManual');
+  $('pocLog').hidden = !CFG.debug;
+
+  var cropCanvas = document.createElement('canvas');
+  var workCanvas = document.createElement('canvas');
+  var rotCanvas = document.createElement('canvas');
+  var qualCanvas = document.createElement('canvas');
+
+  var stream = null, track = null, torchOn = false;
+  var scanId = 0, session = null, workerPromise = null;
+
+  function getWorker() {
+    if (!workerPromise) {
+      workerPromise = (async function () {
+        if (typeof Tesseract === 'undefined') throw new Error('tesseract.min.js 로드 실패 (CDN 차단 여부 확인)');
+        // 사이트 CSP(script-src)에 blob: 이 없어 기본 blob Worker 가 차단됨
+        // → worker 파일을 같은 도메인에 두고 직접 로드 ('self' 허용)
+        var w = await Tesseract.createWorker('eng', 1, {
+          workerPath: new URL('tesseract/worker.min.js', location.href).href,
+          workerBlobURL: false,
+          errorHandler: function (e) { console.error('[tesseract]', e); }
+        });
+        await w.setParameters({
+          tessedit_char_whitelist: '0123456789/ ',
+          tessedit_pageseg_mode: CFG.psm,
+          preserve_interword_spaces: '1'
+        });
+        return w;
+      })();
+      workerPromise.catch(function () { workerPromise = null; });
+    }
+    return workerPromise;
+  }
+
+  async function openScan() {
+    if (!window.isSecureContext) {
+      alertModal('카메라는 HTTPS 환경에서만 사용할 수 있습니다.\n(현재: ' + location.protocol + '//' + location.host + ')\n번호를 직접 입력해주세요.');
+      return;
+    }
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      alertModal('이 브라우저에서는 카메라를 사용할 수 없습니다.\n번호를 직접 입력해주세요.');
+      return;
+    }
+    var id = ++scanId;
+    layer.hidden = false;
+    document.body.style.overflow = 'hidden';
+    dbgBox.hidden = !CFG.debug;
+    guide.classList.remove('ok');
+    btnManual.classList.remove('pulse');
+    btnTorch.hidden = true; torchOn = false; btnTorch.classList.remove('on');
+    history.pushState({ cardScan: true }, '');
+    setTip('카메라 준비 중...');
+
+    var workerP = getWorker();
+
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        audio: false,
+        video: { facingMode: { ideal: 'environment' }, width: { ideal: 1920 }, height: { ideal: 1080 } }
+      });
+    } catch (e) {
+      if (id !== scanId) return;
+      var msg = e && e.name === 'NotAllowedError'
+        ? '카메라 권한이 거부되었습니다.\n브라우저 설정에서 카메라 권한을 허용해주세요.'
+        : e && e.name === 'NotFoundError'
+          ? '사용 가능한 카메라가 없습니다.'
+          : '카메라를 시작할 수 없습니다. (' + (e && e.name) + ')';
+      addLog('실패: ' + msg.split('\n')[0]);
+      closeScan();
+      alertModal(msg);
+      return;
+    }
+    if (id !== scanId) { stopStream(); return; }
+
+    video.srcObject = stream;
+    try { await video.play(); } catch (e) { /* muted+playsinline 이면 대부분 통과 */ }
+    setupTrack();
+
+    setTip('인식 엔진 준비 중...');
+    var worker;
+    try {
+      worker = await workerP;
+    } catch (e) {
+      if (id !== scanId) return;
+      var reason = (e && (e.message || e.toString())) || String(e);
+      console.error('[OCR init]', e);
+      addLog('OCR 엔진 로드 실패: ' + reason);
+      closeScan();
+      alertModal('OCR 엔진을 불러오지 못했습니다.\n' + reason);
+      return;
+    }
+    if (id !== scanId) return;
+
+    session = {
+      votesNo: new Map(), votesExp: new Map(),
+      startedAt: performance.now(), frames: 0, ocrFrames: 0, variantIdx: 0,
+      confirmedNo: null, confirmedAt: 0, hinted: false
+    };
+    setTip(TIP_DEFAULT);
+    loop(id, worker);
+  }
+
+  function closeScan(fromPopState) {
+    scanId++;
+    session = null;
+    stopStream();
+    layer.hidden = true;
+    if ($('sheet').hidden && $('modal').hidden) document.body.style.overflow = '';
+    if (!fromPopState && history.state && history.state.cardScan) history.back();
+  }
+
+  function stopStream() {
+    if (stream) stream.getTracks().forEach(function (t) { t.stop(); });
+    stream = null; track = null;
+    video.srcObject = null;
+  }
+
+  function setupTrack() {
+    track = stream.getVideoTracks()[0];
+    var caps = (track && track.getCapabilities) ? track.getCapabilities() : {};
+    if (caps.focusMode && caps.focusMode.indexOf('continuous') > -1) {
+      track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] }).catch(function () {});
+    }
+    btnTorch.hidden = !caps.torch; // Android Chrome 위주 지원
+  }
+
+  btnTorch.addEventListener('click', function () {
+    if (!track) return;
+    torchOn = !torchOn;
+    track.applyConstraints({ advanced: [{ torch: torchOn }] })
+      .then(function () { btnTorch.classList.toggle('on', torchOn); })
+      .catch(function () { torchOn = false; });
+  });
+
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+
+  async function loop(id, worker) {
+    while (id === scanId && session) {
+      try {
+        await processFrame(id, worker);
+      } catch (e) {
+        console.error(e);
+        if (CFG.debug) dbgText.textContent = 'ERROR: ' + (e && e.message);
+      }
+      await sleep(50);
+    }
+  }
+
+  async function processFrame(id, worker) {
+    if (video.readyState < 2 || !video.videoWidth) { await sleep(100); return; }
+    var s = session;
+    s.frames++;
+    var elapsed = performance.now() - s.startedAt;
+
+    if (!s.hinted && !s.confirmedNo && elapsed > CFG.hintAfterMs) {
+      s.hinted = true;
+      btnManual.classList.add('pulse');
+    }
+
+    var crop = cropGuide();
+    var q = measureQuality(crop);
+    if (q.bright < CFG.minBright) { setTip('더 밝은 곳에서 스캔해주세요', true); renderDebug(null, q, '', 'skip(dark)'); return; }
+    if (q.bright > CFG.maxBright) { setTip('빛 반사를 피해 각도를 조금 바꿔주세요', true); renderDebug(null, q, '', 'skip(bright)'); return; }
+    if (q.blur < CFG.minBlur) { setTip('카드를 흔들리지 않게 잡아주세요', true); renderDebug(null, q, '', 'skip(blur)'); return; }
+    if (!s.confirmedNo) setTip(s.hinted ? '인식이 어려우면 번호를 직접 입력해주세요' : TIP_DEFAULT, s.hinted);
+
+    var variants = ['gray', 'invert', 'otsu'];
+    if (CFG.rotate) variants.push('rot90', 'rot270');
+    var variant = variants[s.variantIdx++ % variants.length];
+    var img = preprocess(crop, variant);
+
+    var t0 = performance.now();
+    var res = await worker.recognize(img);
+    if (id !== scanId || session !== s) return;
+    s.ocrFrames++;
+    var ms = Math.round(performance.now() - t0);
+    var text = (res && res.data && res.data.text) || '';
+    var parsed = parseCard(text);
+
+    parsed.numbers.forEach(function (n) { s.votesNo.set(n, (s.votesNo.get(n) || 0) + 1); });
+    parsed.expiries.forEach(function (e) { s.votesExp.set(e, (s.votesExp.get(e) || 0) + 1); });
+
+    renderDebug(img, q, text, variant + ' ' + ms + 'ms');
+
+    var now = performance.now();
+    if (!s.confirmedNo) {
+      var bestNo = topVote(s.votesNo);
+      if (bestNo && bestNo[1] >= CFG.votesRequired) {
+        s.confirmedNo = bestNo[0];
+        s.confirmedAt = now;
+        guide.classList.add('ok');
+        setTip('카드번호 인식 완료! 유효기간 확인 중...');
+        if (navigator.vibrate) navigator.vibrate(60);
+      }
+    }
+    if (s.confirmedNo) {
+      var bestExp = topVote(s.votesExp);
+      var waited = now - s.confirmedAt > CFG.expiryWaitMs;
+      if ((bestExp && bestExp[1] >= 2) || waited) {
+        finish(s, s.confirmedNo, bestExp ? bestExp[0] : null);
+      }
+    }
+  }
+
+  function topVote(map) {
+    var best = null;
+    map.forEach(function (cnt, key) { if (!best || cnt > best[1]) best = [key, cnt]; });
+    return best;
+  }
+
+  // 정상 스캔 완료 → 카드 등록 화면으로 돌아가 각 입력란에 자동 입력
+  function finish(s, cardNo, exp) {
+    var sec = ((performance.now() - s.startedAt) / 1000).toFixed(1);
+    fillCardNo(cardNo);
+    if (exp) { expMM.value = exp.substr(0, 2); expYY.value = exp.substr(3, 2); }
+    updateSubmit();
+    addLog('성공 ' + sec + 's | OCR ' + s.ocrFrames + '프레임 | ' + maskNo(cardNo) + ' | 유효기간 ' + (exp || '미인식'));
+    closeScan();
+  }
+
+  /* ---------------- 가이드 영역 크롭 (object-fit: cover 보정) ---------------- */
+  function cropGuide() {
+    var vr = video.getBoundingClientRect();
+    var gr = guide.getBoundingClientRect();
+    var vw = video.videoWidth, vh = video.videoHeight;
+    var scale = Math.max(vr.width / vw, vr.height / vh);
+    var ox = (vr.width - vw * scale) / 2, oy = (vr.height - vh * scale) / 2;
+
+    var sx = (gr.left - vr.left - ox) / scale;
+    var sy = (gr.top - vr.top - oy) / scale;
+    var sw = gr.width / scale, sh = gr.height / scale;
+    sx = Math.max(0, sx); sy = Math.max(0, sy);
+    sw = Math.min(vw - sx, sw); sh = Math.min(vh - sy, sh);
+
+    var W = CFG.cropWidth, H = Math.round(W * sh / sw);
+    cropCanvas.width = W; cropCanvas.height = H;
+    var ctx = cropCanvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(video, sx, sy, sw, sh, 0, 0, W, H);
+    return cropCanvas;
+  }
+
+  /* ---------------- 품질 측정: 평균 밝기 + 선명도(Laplacian 분산) ---------------- */
+  function measureQuality(src) {
+    var w = 240, h = Math.round(240 * src.height / src.width);
+    qualCanvas.width = w; qualCanvas.height = h;
+    var ctx = qualCanvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(src, 0, 0, w, h);
+    var d = ctx.getImageData(0, 0, w, h).data;
+    var g = new Float32Array(w * h), sum = 0;
+    for (var i = 0, p = 0; i < d.length; i += 4, p++) {
+      g[p] = d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114;
+      sum += g[p];
+    }
+    var lapSum = 0, lapSq = 0, n = 0;
+    for (var y = 1; y < h - 1; y++) {
+      for (var x = 1; x < w - 1; x++) {
+        var k = y * w + x;
+        var lap = 4 * g[k] - g[k - 1] - g[k + 1] - g[k - w] - g[k + w];
+        lapSum += lap; lapSq += lap * lap; n++;
+      }
+    }
+    var mean = lapSum / n;
+    return { bright: sum / (w * h), blur: lapSq / n - mean * mean };
+  }
+
+  /* ---------------- 전처리 변형 ---------------- */
+  function preprocess(src, variant) {
+    var base = src;
+    if (variant === 'rot90' || variant === 'rot270') {
+      rotCanvas.width = src.height; rotCanvas.height = src.width;
+      var rc = rotCanvas.getContext('2d');
+      rc.save();
+      rc.translate(rotCanvas.width / 2, rotCanvas.height / 2);
+      rc.rotate((variant === 'rot90' ? 90 : -90) * Math.PI / 180);
+      rc.drawImage(src, -src.width / 2, -src.height / 2);
+      rc.restore();
+      base = rotCanvas;
+    }
+    workCanvas.width = base.width; workCanvas.height = base.height;
+    var ctx = workCanvas.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(base, 0, 0);
+    var im = ctx.getImageData(0, 0, workCanvas.width, workCanvas.height);
+    var d = im.data, len = d.length / 4;
+
+    var gray = new Uint8ClampedArray(len), hist = new Uint32Array(256);
+    for (var i = 0, p = 0; i < d.length; i += 4, p++) {
+      var v = (d[i] * 0.299 + d[i + 1] * 0.587 + d[i + 2] * 0.114) | 0;
+      gray[p] = v; hist[v]++;
+    }
+    var lo = 0, hi = 255, acc = 0, cut = len * 0.02;
+    for (lo = 0; lo < 255; lo++) { acc += hist[lo]; if (acc > cut) break; }
+    acc = 0;
+    for (hi = 255; hi > 0; hi--) { acc += hist[hi]; if (acc > cut) break; }
+    var range = Math.max(1, hi - lo);
+    for (p = 0; p < len; p++) gray[p] = (gray[p] - lo) * 255 / range;
+
+    if (variant === 'invert') {
+      for (p = 0; p < len; p++) gray[p] = 255 - gray[p];
+    } else if (variant === 'otsu') {
+      var t = otsu(gray), dark = 0;
+      for (p = 0; p < len; p++) { gray[p] = gray[p] > t ? 255 : 0; if (!gray[p]) dark++; }
+      if (dark > len / 2) for (p = 0; p < len; p++) gray[p] = 255 - gray[p];
+    }
+
+    for (i = 0, p = 0; i < d.length; i += 4, p++) { d[i] = d[i + 1] = d[i + 2] = gray[p]; d[i + 3] = 255; }
+    ctx.putImageData(im, 0, 0);
+    return workCanvas;
+  }
+
+  function otsu(gray) {
+    var hist = new Uint32Array(256), total = gray.length, sum = 0;
+    for (var i = 0; i < total; i++) hist[gray[i]]++;
+    for (i = 0; i < 256; i++) sum += i * hist[i];
+    var sumB = 0, wB = 0, best = 0, thr = 127;
+    for (i = 0; i < 256; i++) {
+      wB += hist[i]; if (!wB) continue;
+      var wF = total - wB; if (!wF) break;
+      sumB += i * hist[i];
+      var mB = sumB / wB, mF = (sum - sumB) / wF;
+      var between = wB * wF * (mB - mF) * (mB - mF);
+      if (between > best) { best = between; thr = i; }
+    }
+    return thr;
+  }
+
+  /* ---------------- OCR 결과 파싱 ---------------- */
+  function parseCard(text) {
+    var numbers = new Set(), expiries = new Set();
+
+    // a) 한 줄 안의 숫자열 (가로형)
+    text.split(/\n+/).forEach(function (line) {
+      var d = line.replace(/[^0-9]/g, '');
+      [16, 15].forEach(function (len) {
+        for (var i = 0; i + len <= d.length; i++) {
+          var c = d.substr(i, len);
+          if (validCardNo(c)) numbers.add(c);
+        }
+      });
+    });
+
+    // b) 4자리 묶음 4개 연속 (줄바꿈/세로형), AMEX 4-6-5
+    var tokens = text.split(/[^0-9]+/).filter(Boolean);
+    for (var i = 0; i < tokens.length; i++) {
+      var g4 = tokens.slice(i, i + 4);
+      if (g4.length === 4 && g4.every(function (t) { return t.length === 4; })) {
+        var c4 = g4.join('');
+        if (validCardNo(c4)) numbers.add(c4);
+      }
+      var g3 = tokens.slice(i, i + 3);
+      if (g3.length === 3 && g3[0].length === 4 && g3[1].length === 6 && g3[2].length === 5) {
+        var c3 = g3.join('');
+        if (validCardNo(c3)) numbers.add(c3);
+      }
+    }
+
+    // c) 유효기간 MM/YY (과거 날짜 = VALID FROM 자동 제외)
+    var re = /(?:^|[^0-9])(0[1-9]|1[0-2]) ?\/ ?([0-9]{2})(?![0-9])/g, m;
+    while ((m = re.exec(text))) {
+      if (validExpiry(m[1], m[2])) expiries.add(m[1] + '/' + m[2]);
+      re.lastIndex = m.index + 1;
+    }
+    return { numbers: Array.from(numbers), expiries: Array.from(expiries) };
+  }
+
+  function maskNo(n) { return n.substr(0, 4) + ' **** **** ' + n.substr(n.length - 4); }
+
+  function setTip(msg, warn) {
+    if (tipEl.textContent !== msg) tipEl.textContent = msg;
+    tipEl.classList.toggle('warn', !!warn);
+  }
+
+  function renderDebug(img, q, text, label) {
+    if (!CFG.debug || !session) return;
+    if (img) {
+      dbgCanvas.width = img.width; dbgCanvas.height = img.height;
+      dbgCanvas.getContext('2d').drawImage(img, 0, 0);
+    }
+    var s = session, votes = [], exps = [];
+    s.votesNo.forEach(function (c, k) { votes.push(maskNo(k) + ' x' + c); });
+    s.votesExp.forEach(function (c, k) { exps.push(k + ' x' + c); });
+    dbgText.textContent =
+      'cam ' + video.videoWidth + 'x' + video.videoHeight + ' | frame ' + s.frames + ' | ocr ' + s.ocrFrames +
+      ' | ' + ((performance.now() - s.startedAt) / 1000).toFixed(1) + 's\n' +
+      label + ' | bright ' + q.bright.toFixed(0) + ' | blur ' + q.blur.toFixed(0) + ' | psm ' + CFG.psm + '\n' +
+      (text ? 'OCR: ' + text.replace(/\s+/g, ' ').trim() + '\n' : '') +
+      '번호후보: ' + (votes.join(', ') || '-') + '\n' +
+      '유효기간후보: ' + (exps.join(', ') || '-');
+  }
+
+  function addLog(msg) {
+    console.log('[card-scan]', msg);
+    if (!CFG.debug) return;
+    var t = new Date().toTimeString().substr(0, 8);
+    $('log').textContent = '[' + t + '] ' + msg + '\n' + $('log').textContent;
+  }
+
+  /* ---------------- 이벤트 ---------------- */
+  $('btnScan').addEventListener('click', openScan);
+  // 뒤로가기: 스캔 없이 복귀, 수동 입력 데이터 유지 (5-1)
+  $('btnBack').addEventListener('click', function () {
+    if (session) addLog('취소(뒤로가기) ' + ((performance.now() - session.startedAt) / 1000).toFixed(1) + 's');
+    closeScan();
+  });
+  // 번호 직접 입력하기: 카드 등록 화면으로, 수동 입력 데이터 유지 (5-2)
+  btnManual.addEventListener('click', function () {
+    if (session) addLog('직접입력 전환 ' + ((performance.now() - session.startedAt) / 1000).toFixed(1) + 's');
+    closeScan();
+    var empty = inputOrder().filter(function (el) { return !el.value; })[0];
+    if (empty) empty.focus();
+  });
+  window.addEventListener('popstate', function () {
+    if (!layer.hidden) closeScan(true); // Android 하드웨어 뒤로가기
+  });
+  $('btnClearLog').addEventListener('click', function () { $('log').textContent = ''; });
+
+  updateSubmit();
+})();
+</script>
+</body>
+</html>
