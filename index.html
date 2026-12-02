@@ -1,0 +1,530 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>촛불 끄기 이벤트 PoC</title>
+<!--
+  [PoC] 촛불 끄기 프로모션 - 마이크 "후~" 불기 감지 - 운영 배포 금지
+  - 마이크: getUserMedia (HTTPS 또는 localhost 에서만 동작)
+  - 음성 데이터는 브라우저 안에서만 분석하며 서버로 전송하지 않음
+  - 감지 방식
+      1) 시작 시 약 1초간 주변 소음을 측정해 기준값(noise floor)을 잡음
+      2) 저주파 대역(약 50~1500Hz) 에너지가 기준값보다 '민감도(dB)' 이상 커지면 "부는 중"
+      3) 부는 동안 불이 켜진 초 하나씩 체력이 깎여 꺼짐 (세게 불수록 빨리 꺼짐)
+      4) (옵션) 음성 필터: 바람 소리는 노이즈처럼 평평한 스펙트럼이라 spectral flatness 가 높음 → 말소리 오탐 줄이기
+  - 마이크 권한 거부/미지원 시 촛불 터치로 끄기 (기존 방식) 폴백
+  - URL 파라미터
+      ?debug=1        디버그 패널 펼침
+      ?candles=5      초 개수 (1~9)
+      ?sens=18        민감도 dB (작을수록 약하게 불어도 꺼짐)
+-->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/dist/web/variable/pretendardvariable-dynamic-subset.min.css">
+<style>
+  :root {
+    --bg: #f6f1e7;
+    --surface: #fff;
+    --text-primary: #111;
+    --text-secondary: #555f5b;
+    --text-tertiary: #7b7b7b;
+    --brand: #1f4d3a;
+    --brand-light: #e4ede8;
+    --accent: #c9a063;
+    --danger: #d24b3c;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font-family: "Pretendard Variable", Pretendard, -apple-system, system-ui, sans-serif;
+    background: var(--bg);
+    color: var(--text-primary);
+    -webkit-user-select: none; user-select: none;
+    overscroll-behavior: none;
+  }
+  .wrap {
+    max-width: 480px; margin: 0 auto; min-height: 100%;
+    padding: 24px 16px calc(24px + env(safe-area-inset-bottom));
+    display: flex; flex-direction: column; align-items: center;
+  }
+  .eyebrow { font-size: 13px; color: var(--accent); font-weight: 700; letter-spacing: .08em; }
+  h1 { margin: 6px 0 4px; font-size: 24px; font-weight: 800; text-align: center; line-height: 1.35; }
+  .desc { margin: 0; font-size: 14px; color: var(--text-secondary); text-align: center; line-height: 1.5; }
+
+  /* ===== Stage (dim when lit) ===== */
+  .stage {
+    position: relative; width: 100%; margin: 20px 0 12px; padding: 40px 0 24px;
+    border-radius: 20px; overflow: hidden;
+    background: radial-gradient(circle at 50% 35%, #3a2e22 0%, #17120d 70%);
+    transition: background .8s;
+  }
+  .stage.all-out { background: radial-gradient(circle at 50% 35%, #2a2a2a 0%, #0d0d0d 70%); }
+  .glow {
+    position: absolute; inset: 0; pointer-events: none;
+    background: radial-gradient(circle at 50% 30%, rgba(255,190,90,.35), transparent 60%);
+    transition: opacity .5s;
+  }
+
+  /* ===== Cake ===== */
+  .cake { position: relative; width: 240px; margin: 0 auto; }
+  .candles {
+    display: flex; justify-content: center; gap: 14px;
+    height: 110px; align-items: flex-end; position: relative; z-index: 2;
+  }
+  .candle {
+    position: relative; width: 14px; height: 56px; border-radius: 3px 3px 0 0;
+    background: repeating-linear-gradient(135deg, #fff 0 6px, #9cc5ae 6px 12px);
+    cursor: pointer;
+  }
+  .candle::before { /* wick */
+    content: ""; position: absolute; left: 50%; top: -8px; width: 2px; height: 8px;
+    margin-left: -1px; background: #333; border-radius: 1px;
+  }
+  .candle::after { /* bigger touch area */
+    content: ""; position: absolute; left: -10px; right: -10px; top: -50px; bottom: 0;
+  }
+  .flame {
+    --lean: 0deg; --squash: 1;
+    position: absolute; left: 50%; bottom: calc(100% + 6px);
+    width: 16px; height: 30px; margin-left: -8px;
+    border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%;
+    background: radial-gradient(ellipse at 50% 75%, #fff 0%, #ffe9a0 25%, #ffb43a 55%, rgba(255,100,20,.0) 75%);
+    transform-origin: 50% 100%;
+    transform: rotate(var(--lean)) scaleY(var(--squash));
+    filter: drop-shadow(0 0 8px rgba(255,170,60,.9));
+    transition: transform .08s linear, opacity .25s;
+  }
+  .flame-inner { width: 100%; height: 100%; animation: flicker .12s infinite alternate; border-radius: inherit; }
+  @keyframes flicker {
+    from { transform: scale(1, 1) translateX(0); }
+    to   { transform: scale(.94, 1.05) translateX(.5px); }
+  }
+  .candle.out .flame { opacity: 0; transform: rotate(var(--lean)) scale(.2); }
+  .smoke {
+    position: absolute; left: 50%; bottom: calc(100% + 4px); width: 10px; height: 10px; margin-left: -5px;
+    border-radius: 50%; background: rgba(220,220,220,.6); opacity: 0; pointer-events: none;
+  }
+  .candle.out .smoke { animation: smoke 1.6s ease-out forwards; }
+  .candle.out .smoke:nth-child(3) { animation-delay: .2s; }
+  .candle.out .smoke:nth-child(4) { animation-delay: .4s; }
+  @keyframes smoke {
+    0%   { opacity: .7; transform: translate(0, 0) scale(.6); }
+    100% { opacity: 0;  transform: translate(8px, -70px) scale(2.6); }
+  }
+  .hp { /* candle hp bar (debug-ish but nice feedback) */
+    position: absolute; left: -3px; right: -3px; bottom: -8px; height: 3px; border-radius: 2px;
+    background: rgba(255,255,255,.15); overflow: hidden; z-index: 3;
+  }
+  .hp > i { display: block; height: 100%; width: 100%; background: var(--accent); transition: width .08s linear; }
+  .candle.out .hp { opacity: 0; }
+
+  .tier { position: relative; margin: 0 auto; border-radius: 10px 10px 6px 6px; }
+  .tier.top { width: 180px; height: 56px; background: #fdf6ea; z-index: 1; }
+  .tier.top::before { /* icing drip */
+    content: ""; position: absolute; left: 0; right: 0; top: 0; height: 18px; border-radius: 10px 10px 0 0;
+    background: radial-gradient(circle at 10px 18px, transparent 8px, #6b8f5a 8.5px) 0 0 / 20px 22px repeat-x;
+  }
+  .tier.bottom { width: 240px; height: 70px; background: #7a5a3c; margin-top: -2px; }
+  .tier.bottom::before {
+    content: ""; position: absolute; left: 0; right: 0; top: 18px; height: 10px; background: #fdf6ea;
+  }
+  .plate { width: 280px; height: 14px; margin: -4px auto 0; border-radius: 50%; background: #d9d4cb; }
+
+  /* ===== Mic meter ===== */
+  .meter-row { width: 100%; display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+  .mic-ico { width: 22px; height: 22px; flex: none; color: var(--text-tertiary); }
+  .mic-ico.on { color: var(--brand); }
+  .meter { position: relative; flex: 1; height: 10px; border-radius: 5px; background: #e2ddd3; overflow: hidden; }
+  .meter > i { display: block; height: 100%; width: 0; background: var(--brand); border-radius: 5px; transition: width .05s linear; }
+  .meter > i.blow { background: var(--accent); }
+  .meter > b { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--danger); left: 60%; }
+
+  .status { min-height: 22px; margin: 10px 0 0; font-size: 15px; font-weight: 600; text-align: center; color: var(--brand); }
+  .status.warn { color: var(--danger); }
+
+  .btn {
+    width: 100%; height: 54px; margin-top: 16px; border: 0; border-radius: 12px;
+    font: inherit; font-size: 16px; font-weight: 700; cursor: pointer;
+    background: var(--brand); color: #fff;
+  }
+  .btn:disabled { opacity: .5; }
+  .btn.ghost { background: transparent; color: var(--text-secondary); height: 44px; margin-top: 6px; font-weight: 500; font-size: 14px; text-decoration: underline; }
+
+  /* ===== Debug ===== */
+  details.debug {
+    width: 100%; margin-top: 16px; padding: 10px 12px; border-radius: 10px; background: #fff;
+    font-size: 12px; color: var(--text-secondary);
+  }
+  details.debug summary { font-weight: 700; cursor: pointer; }
+  .dbg-grid { display: grid; grid-template-columns: auto 1fr; gap: 4px 10px; margin-top: 8px; font-variant-numeric: tabular-nums; }
+  .dbg-grid label { display: contents; }
+  .dbg-grid input[type=range] { width: 100%; }
+  canvas#spec { width: 100%; height: 60px; margin-top: 8px; background: #111; border-radius: 6px; display: block; }
+
+  /* ===== Result modal ===== */
+  .dim {
+    position: fixed; inset: 0; background: rgba(0,0,0,.55); display: none;
+    align-items: center; justify-content: center; padding: 24px; z-index: 10;
+  }
+  .dim.show { display: flex; }
+  .modal {
+    width: 100%; max-width: 320px; padding: 28px 20px 20px; border-radius: 16px; background: #fff; text-align: center;
+    animation: pop .35s cubic-bezier(.2,1.4,.4,1);
+  }
+  @keyframes pop { from { transform: scale(.8); opacity: 0; } to { transform: scale(1); opacity: 1; } }
+  .modal .big { font-size: 40px; }
+  .modal h2 { margin: 8px 0 6px; font-size: 20px; }
+  .modal p { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.5; }
+  .modal .point { margin-top: 12px; font-size: 26px; font-weight: 800; color: var(--brand); }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="eyebrow">OSULLOC BIRTHDAY EVENT</div>
+  <h1>촛불을 후~ 불어<br>꺼주세요!</h1>
+  <p class="desc">마이크에 대고 바람을 불면 촛불이 꺼져요.<br>모든 촛불을 끄면 적립금을 드려요.</p>
+
+  <div class="stage" id="stage">
+    <div class="glow" id="glow"></div>
+    <div class="cake">
+      <div class="candles" id="candles"></div>
+      <div class="tier top"></div>
+      <div class="tier bottom"></div>
+      <div class="plate"></div>
+    </div>
+  </div>
+
+  <div class="meter-row">
+    <svg class="mic-ico" id="micIco" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3"/></svg>
+    <div class="meter"><i id="meterBar"></i><b id="meterTh"></b></div>
+  </div>
+  <p class="status" id="status">아래 버튼을 눌러 마이크를 켜주세요</p>
+
+  <button class="btn" id="btnStart" type="button">🎤 마이크 켜고 시작하기</button>
+  <button class="btn ghost" id="btnReset" type="button">처음부터 다시</button>
+
+  <details class="debug" id="debug">
+    <summary>디버그 / 튜닝</summary>
+    <div class="dbg-grid">
+      <span>저주파 레벨</span><span id="dLevel">-</span>
+      <span>소음 기준값</span><span id="dFloor">-</span>
+      <span>기준 대비</span><span id="dDiff">-</span>
+      <span>Flatness</span><span id="dFlat">-</span>
+      <span>판정</span><span id="dJudge">-</span>
+      <span>샘플레이트</span><span id="dRate">-</span>
+      <label><span>민감도 <b id="dSensV"></b>dB</span><input type="range" id="dSens" min="6" max="40" step="1"></label>
+      <label><span>음성 필터 <b id="dFlatV"></b></span><input type="range" id="dFlatTh" min="0" max="0.6" step="0.01"></label>
+      <label><span>필터 사용</span><span><input type="checkbox" id="dFlatOn"> flatness 이하면 무시(말소리 오탐 방지)</span></label>
+    </div>
+    <canvas id="spec" width="600" height="120"></canvas>
+    <button class="btn ghost" id="btnRecal" type="button" style="height:32px;margin-top:4px">소음 기준값 다시 측정</button>
+  </details>
+</div>
+
+<div class="dim" id="dim">
+  <div class="modal">
+    <div class="big">🎉</div>
+    <h2>촛불을 모두 껐어요!</h2>
+    <p>생일 축하 적립금이 지급되었어요.</p>
+    <div class="point">1,000P</div>
+    <button class="btn" id="btnClose" type="button">확인</button>
+  </div>
+</div>
+
+<script>
+(function () {
+  'use strict';
+
+  /* ===================== 설정 ===================== */
+  var qs = new URLSearchParams(location.search);
+  var CFG = {
+    candles: clamp(parseInt(qs.get('candles') || '5', 10), 1, 9),
+    sensDb: clamp(parseFloat(qs.get('sens') || '18'), 6, 40), // 기준값 대비 몇 dB 커지면 '부는 중'
+    bandLowHz: 50,          // 바람 소리 감지 대역
+    bandHighHz: 1500,
+    flatFromHz: 100,        // flatness 계산 대역
+    flatToHz: 4000,
+    flatTh: 0.18,           // 음성 필터 임계값
+    flatOn: false,          // 음성 필터 기본 OFF (실기기에서 값 보고 켜기)
+    holdMs: 120,            // 이 시간 이상 연속으로 불어야 인정 (탁 치는 소리 등 오탐 방지)
+    candleHp: 0.45,         // 초 1개 끄는 데 필요한 '부는 시간(초)' (강도 1 기준)
+    calibrateMs: 1000
+  };
+
+  /* ===================== DOM ===================== */
+  var $ = function (id) { return document.getElementById(id); };
+  var elCandles = $('candles'), elStage = $('stage'), elGlow = $('glow'), elStatus = $('status');
+  var elMeter = $('meterBar'), elMeterTh = $('meterTh'), elMic = $('micIco');
+  var btnStart = $('btnStart');
+  var specCv = $('spec'), specCx = specCv.getContext('2d');
+
+  if (qs.get('debug') === '1') $('debug').open = true;
+
+  /* ===================== 촛불 ===================== */
+  var candles = [];
+  function buildCandles() {
+    elCandles.innerHTML = '';
+    candles = [];
+    for (var i = 0; i < CFG.candles; i++) {
+      var c = document.createElement('div');
+      c.className = 'candle';
+      c.style.height = (50 + (i % 2 ? 8 : 0)) + 'px';
+      c.innerHTML = '<div class="flame"><div class="flame-inner"></div></div>' +
+                    '<div class="smoke"></div><div class="smoke"></div><div class="smoke"></div>' +
+                    '<div class="hp"><i></i></div>';
+      var obj = { el: c, flame: c.querySelector('.flame'), hpBar: c.querySelector('.hp > i'), hp: 1, out: false };
+      (function (o) {
+        // 폴백: 터치로 끄기
+        c.addEventListener('click', function () { if (!o.out) extinguish(o); });
+      })(obj);
+      elCandles.appendChild(c);
+      candles.push(obj);
+    }
+    elStage.classList.remove('all-out');
+    elGlow.style.opacity = 1;
+  }
+
+  function litCandles() { return candles.filter(function (c) { return !c.out; }); }
+
+  function extinguish(c) {
+    c.out = true; c.hp = 0;
+    c.hpBar.style.width = '0%';
+    c.el.classList.add('out');
+    if (navigator.vibrate) navigator.vibrate(30);
+    var remain = litCandles().length;
+    elGlow.style.opacity = remain / candles.length;
+    if (remain === 0) onComplete();
+    else setStatus('좋아요! ' + remain + '개 남았어요', false);
+  }
+
+  function setLean(intensity) {
+    // 부는 세기에 따라 불꽃이 기울고 납작해짐
+    candles.forEach(function (c, i) {
+      if (c.out) return;
+      var jitter = intensity > 0 ? (Math.random() - 0.3) * 10 * intensity : 0;
+      c.flame.style.setProperty('--lean', (intensity * 35 + jitter).toFixed(1) + 'deg');
+      c.flame.style.setProperty('--squash', (1 - intensity * 0.45).toFixed(2));
+    });
+  }
+
+  var completed = false;
+  function onComplete() {
+    if (completed) return;
+    completed = true;
+    elStage.classList.add('all-out');
+    setLean(0);
+    setStatus('🎉 촛불을 모두 껐어요!', false);
+    stopMic();
+    // TODO: 실제 적립금 지급 API 호출 (서버에서 중복 지급/이벤트 기간/회원 검증 필수)
+    // $.ajax({ url: '/kr/ko/event/candle/reward', type: 'POST', ... })
+    setTimeout(function () { $('dim').classList.add('show'); }, 900);
+  }
+
+  function setStatus(msg, warn) {
+    elStatus.textContent = msg;
+    elStatus.classList.toggle('warn', !!warn);
+  }
+
+  /* ===================== 마이크 ===================== */
+  var audio = { ctx: null, stream: null, analyser: null, freq: null, raf: 0 };
+  var floorDb = null, calibUntil = 0, calibSamples = [];
+  var blowStart = 0, lastTs = 0, target = null;
+
+  btnStart.addEventListener('click', startMic);
+
+  function startMic() {
+    if (!window.isSecureContext || !navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      setStatus('HTTPS(또는 localhost)에서만 마이크를 쓸 수 있어요. 촛불을 터치해서 꺼주세요.', true);
+      return;
+    }
+    // iOS: AudioContext 는 사용자 제스처 안에서 동기적으로 생성/resume 해야 함
+    var AC = window.AudioContext || window.webkitAudioContext;
+    audio.ctx = new AC();
+    audio.ctx.resume();
+    btnStart.disabled = true;
+    setStatus('마이크 권한을 허용해주세요', false);
+
+    navigator.mediaDevices.getUserMedia({
+      audio: {
+        // 바람 소리를 '잡음'으로 지워버리지 않도록 전처리 끄기
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false
+      }
+    }).then(function (stream) {
+      audio.stream = stream;
+      var src = audio.ctx.createMediaStreamSource(stream);
+      var an = audio.ctx.createAnalyser();
+      an.fftSize = 2048;
+      an.smoothingTimeConstant = 0.2;
+      src.connect(an);
+      audio.analyser = an;
+      audio.freq = new Float32Array(an.frequencyBinCount);
+      $('dRate').textContent = audio.ctx.sampleRate + 'Hz';
+      elMic.classList.add('on');
+      btnStart.style.display = 'none';
+      calibrate();
+      lastTs = performance.now();
+      loop();
+    }).catch(function (err) {
+      console.warn(err);
+      btnStart.disabled = false;
+      setStatus('마이크를 사용할 수 없어요 (' + err.name + '). 촛불을 터치해서 꺼주세요.', true);
+      try { audio.ctx.close(); } catch (e) {}
+      audio.ctx = null;
+    });
+  }
+
+  function calibrate() {
+    floorDb = null;
+    calibSamples = [];
+    calibUntil = performance.now() + CFG.calibrateMs;
+    setStatus('주변 소음 측정 중… 잠시 조용히 해주세요', false);
+  }
+
+  function stopMic() {
+    cancelAnimationFrame(audio.raf);
+    if (audio.stream) audio.stream.getTracks().forEach(function (t) { t.stop(); });
+    if (audio.ctx) { try { audio.ctx.close(); } catch (e) {} }
+    audio.stream = audio.ctx = audio.analyser = null;
+    elMic.classList.remove('on');
+    elMeter.style.width = '0%';
+  }
+  window.addEventListener('pagehide', stopMic);
+
+  /* dB(FFT bin) → 대역 평균 파워(dB), spectral flatness */
+  function analyse() {
+    var an = audio.analyser, f = audio.freq;
+    an.getFloatFrequencyData(f);
+    var binHz = audio.ctx.sampleRate / an.fftSize;
+
+    var lo = Math.max(1, Math.round(CFG.bandLowHz / binHz)), hi = Math.round(CFG.bandHighHz / binHz);
+    var sum = 0;
+    for (var i = lo; i <= hi; i++) sum += Math.pow(10, f[i] / 10);
+    var levelDb = 10 * Math.log10(sum / (hi - lo + 1) + 1e-20);
+
+    var a = Math.round(CFG.flatFromHz / binHz), b = Math.round(CFG.flatToHz / binHz);
+    var logSum = 0, linSum = 0, n = 0;
+    for (var j = a; j <= b; j++) {
+      var p = Math.pow(10, f[j] / 10) + 1e-20;
+      logSum += Math.log(p); linSum += p; n++;
+    }
+    var flat = Math.exp(logSum / n) / (linSum / n);
+    return { levelDb: levelDb, flat: flat };
+  }
+
+  function loop() {
+    audio.raf = requestAnimationFrame(loop);
+    if (!audio.analyser) return;
+    var now = performance.now();
+    var dt = Math.min(0.1, (now - lastTs) / 1000);
+    lastTs = now;
+
+    var r = analyse();
+    drawSpectrum();
+
+    // 1) 소음 기준값 측정
+    if (floorDb === null) {
+      calibSamples.push(r.levelDb);
+      if (now >= calibUntil) {
+        calibSamples.sort(function (x, y) { return x - y; });
+        floorDb = calibSamples[Math.floor(calibSamples.length * 0.6)];
+        setStatus('이제 화면 아래 마이크 쪽으로 후~ 불어보세요!', false);
+      }
+      updateMeter(0, false);
+      updateDebug(r, null, '측정중');
+      return;
+    }
+
+    // 2) 판정
+    var diff = r.levelDb - floorDb;
+    var loudEnough = diff >= CFG.sensDb;
+    var noiseLike = !CFG.flatOn || r.flat >= CFG.flatTh;
+    var blowingRaw = loudEnough && noiseLike;
+
+    if (blowingRaw) { if (!blowStart) blowStart = now; }
+    else blowStart = 0;
+    var blowing = blowStart && (now - blowStart >= CFG.holdMs);
+
+    // 세기 0~1 (임계값에서 0.3, +15dB 에서 1)
+    var intensity = blowing ? clamp(0.3 + (diff - CFG.sensDb) / 15 * 0.7, 0.3, 1) : 0;
+
+    // 조용할 때 기준값 천천히 따라가기 (환경 변화 대응)
+    if (!blowingRaw && diff < CFG.sensDb * 0.5) floorDb = floorDb * 0.995 + r.levelDb * 0.005;
+
+    // 3) 촛불 체력 깎기
+    if (blowing && !completed) {
+      var lit = litCandles();
+      if (!target || target.out) target = lit[Math.floor(Math.random() * lit.length)];
+      if (target) {
+        target.hp -= dt * intensity / CFG.candleHp;
+        target.hpBar.style.width = Math.max(0, target.hp * 100) + '%';
+        if (target.hp <= 0) { extinguish(target); target = null; }
+      }
+    }
+    setLean(intensity);
+    updateMeter(clamp(diff / (CFG.sensDb / 0.6), 0, 1), blowing);
+    updateDebug(r, diff, blowing ? '💨 부는 중' : (loudEnough && !noiseLike ? '소리(음성?)' : '-'));
+  }
+
+  function updateMeter(v, blowing) {
+    elMeter.style.width = (v * 100).toFixed(0) + '%';
+    elMeter.classList.toggle('blow', !!blowing);
+  }
+
+  function updateDebug(r, diff, judge) {
+    if (!$('debug').open) return;
+    $('dLevel').textContent = r.levelDb.toFixed(1) + ' dB';
+    $('dFloor').textContent = floorDb === null ? '측정중' : floorDb.toFixed(1) + ' dB';
+    $('dDiff').textContent = diff === null ? '-' : (diff >= 0 ? '+' : '') + diff.toFixed(1) + ' dB';
+    $('dFlat').textContent = r.flat.toFixed(3);
+    $('dJudge').textContent = judge;
+  }
+
+  function drawSpectrum() {
+    if (!$('debug').open) return;
+    var f = audio.freq, w = specCv.width, h = specCv.height;
+    var binHz = audio.ctx.sampleRate / audio.analyser.fftSize;
+    var maxBin = Math.round(5000 / binHz);
+    specCx.fillStyle = '#111'; specCx.fillRect(0, 0, w, h);
+    var bw = w / maxBin;
+    for (var i = 0; i < maxBin; i++) {
+      var v = clamp((f[i] + 110) / 90, 0, 1);
+      var hz = i * binHz;
+      specCx.fillStyle = (hz >= CFG.bandLowHz && hz <= CFG.bandHighHz) ? '#c9a063' : '#5c8a72';
+      specCx.fillRect(i * bw, h - v * h, Math.max(1, bw - .5), v * h);
+    }
+  }
+
+  /* ===================== 디버그 컨트롤 ===================== */
+  var dSens = $('dSens'), dFlatTh = $('dFlatTh'), dFlatOn = $('dFlatOn');
+  dSens.value = CFG.sensDb; dFlatTh.value = CFG.flatTh; dFlatOn.checked = CFG.flatOn;
+  function syncDbg() {
+    CFG.sensDb = +dSens.value; CFG.flatTh = +dFlatTh.value; CFG.flatOn = dFlatOn.checked;
+    $('dSensV').textContent = CFG.sensDb; $('dFlatV').textContent = CFG.flatTh.toFixed(2);
+  }
+  [dSens, dFlatTh, dFlatOn].forEach(function (el) { el.addEventListener('input', syncDbg); });
+  syncDbg();
+  elMeterTh.style.left = '60%'; // 미터의 60% 지점 = 민감도 임계값
+  $('btnRecal').addEventListener('click', function () { if (audio.analyser) calibrate(); });
+
+  /* ===================== 리셋 / 닫기 ===================== */
+  $('btnReset').addEventListener('click', function () {
+    completed = false; target = null; blowStart = 0;
+    $('dim').classList.remove('show');
+    buildCandles();
+    if (audio.analyser) {
+      setStatus('후~ 불어보세요!', false);
+    } else {
+      btnStart.style.display = ''; btnStart.disabled = false;
+      setStatus('아래 버튼을 눌러 마이크를 켜주세요', false);
+    }
+  });
+  $('btnClose').addEventListener('click', function () { $('dim').classList.remove('show'); });
+
+  function clamp(v, a, b) { return Math.min(b, Math.max(a, isNaN(v) ? a : v)); }
+
+  buildCandles();
+})();
+</script>
+</body>
+</html>
